@@ -1,0 +1,585 @@
+---
+title: "Genome-wide analysis of isoform switching driven by the oncogene fusion gene EWS-FLI1"
+subtitle: "Differential Isoform Expression and Switching Analysis: ASP14 Cell Line - Control vs Doxycycline Treatment"
+author: "Eira Fontanals Muñoz"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Introduction
+
+## Background
+
+Alternative splicing and isoform switching are key mechanisms that expand the functional diversity of the transcriptome. A single gene can produce multiple transcript isoforms through alternative splicing, alternative transcription start sites (ATSS), and alternative transcription termination sites (ATTS). When the **dominant isoform** of a gene changes between conditions — for example, isoform A is the most used in condition 1 but isoform B becomes dominant in condition 2 — we call this an **isoform switch**.
+
+Isoform switches can have profound biological consequences: they can alter protein domains, affect coding potential, trigger nonsense-mediated decay (NMD), or change protein localization signals. Unlike standard differential gene expression analysis, isoform switching analysis reveals regulatory changes that occur **within** genes — changes that are invisible at the gene level.
+
+## Objective
+
+This project uses **IsoformSwitchAnalyzeR (version 2.2.0)** (Vitting-Seerup, K. et al., 2019, https://doi.org/10.1093/bioinformatics/btz247) to analyze isoform switching events in the ASP14 cell line, comparing **Control** vs **Doxycycline** treatment conditions. The data was pre-processed through a standard RNA-seq pipeline (alignment with STAR, transcript assembly and quantification with StringTie) and is restricted to **chromosome 10** to keep computation manageable.
+
+## The IsoformSwitchAnalyzeR Workflow
+
+The analysis follows a structured pipeline:
+
+1. **Data Import** — Load quantification data and experimental design
+2. **Filtering** — Remove lowly expressed and uninformative isoforms
+3. **Statistical Testing** — Identify significant isoform switches using DEXSeq
+4. **ORF Analysis** — Annotate open reading frames and predict NMD sensitivity
+5. **Sequence Extraction** — Obtain nucleotide and amino acid sequences for external tools
+6. **Alternative Splicing Analysis** — Classify the types of splicing events
+7. **Isoform Switching Analysis** — Determine functional consequences
+8. **Gene-Specific Analysis** — Detailed inspection of individual switching events
+9. **Conclusions** — Summary and interpretation
+
+## Package Installation and Loading
+
+The following packages are required. Uncomment the installation lines if running for the first time.
+
+```{r}
+# INSTALLATION (uncomment if needed)
+# install.packages("BiocManager")
+# BiocManager::install("IsoformSwitchAnalyzeR")  # VERSION 2.2.0
+# BiocManager::install("BSgenome.Hsapiens.UCSC.hg19")
+```
+
+```{r}
+library(IsoformSwitchAnalyzeR)
+library(BSgenome.Hsapiens.UCSC.hg19)
+library(ggplot2)
+```
+
+# Data Import
+
+## Setting Up Paths and Experimental Design
+
+First, we define the paths to our input data. The quantification was performed by **StringTie**, which produces abundance tables (`.ctab` files) for each sample. We also need the reference GTF annotation that was used during transcript assembly.
+
+Paths are given relative to the repository root -- see `data/README.md` for how to
+obtain the StringTie quantification files and reference GTF referenced below.
+
+```{r}
+# Paths, relative to the repository root (this .Rmd lives in notebook/)
+base_dir  <- ".."
+quant_dir <- file.path(base_dir, "data/transcriptomes_quantification")
+gtf_path  <- file.path(base_dir, "data/reference_transcriptome_annotation.gtf")
+
+# Define sample identifiers
+sample_ids <- c("ASP14_1", "ASP14_2", "ASP14_3",
+                "ASP14_doxycycline_1", "ASP14_doxycycline_2", "ASP14_doxycycline_3")
+```
+
+Next, we create the **design matrix**, which tells IsoformSwitchAnalyzeR which samples belong to which experimental condition. This is essential for the statistical comparison.
+
+```{r}
+design_matrix <- data.frame(
+    sampleID  = paste0(sample_ids, "_chr10enriched_Aligned.sortedByCoord.out"),
+    condition = c(rep("Control", 3), rep("Doxycycline", 3))
+)
+design_matrix
+```
+
+## Importing Quantification Data
+
+We perform the import in two steps:
+
+1. **`importIsoformExpression()`** reads the StringTie output files (count and abundance tables) from the directory structure.
+2. **`importRdata()`** combines the expression data with the experimental design and the GTF annotation into a single `switchAnalyzeRlist` object — the central data structure used throughout the analysis.
+
+By supplying the GTF file to the `isoformExonAnnoation` argument, IsoformSwitchAnalyzeR automatically imports and integrates CDS (Coding Sequence) regions as the ORF annotations (when `addAnnotatedORFs = TRUE`, which is the default).
+
+```{r}
+# Step 1: Read StringTie quantification files
+switch_list <- importIsoformExpression(
+    parentDir  = quant_dir,
+    readLength = 100,
+    showProgress = FALSE
+)
+
+# Step 2: Create the switchAnalyzeRlist object
+my_switch_list <- importRdata(
+    isoformCountMatrix   = switch_list$counts,
+    isoformRepExpression = switch_list$abundance,
+    designMatrix         = design_matrix,
+    isoformExonAnnoation = gtf_path,
+    showProgress         = FALSE
+)
+```
+
+```{r}
+n_isoforms <- nrow(my_switch_list$isoformFeatures)
+n_genes <- length(unique(my_switch_list$isoformFeatures$gene_id))
+
+n_isoforms
+n_genes
+```
+
+**Import summary.** A total of **6375 isoforms** belonging to **1587 genes** were imported into the `switchAnalyzeRlist`.
+
+# Filtering
+
+Before running the statistical analysis, we need to remove uninformative genes and isoforms. This step is critical because:
+
+- **Single-isoform genes** cannot undergo isoform switching by definition
+- **Lowly expressed isoforms** may represent quantification noise rather than true biological signal
+- **Lowly expressed genes** make Isoform Fraction (IF) calculations unreliable (dividing by a very small gene expression value amplifies noise)
+
+The `preFilter()` function removes isoforms and genes based on several criteria:
+
+| Filter | Purpose |
+|--------|---------|
+| Multi-isoform genes | Keeps only genes with ≥2 isoforms |
+| Gene expression cutoff | Removes genes with expression below threshold |
+| Isoform expression cutoff | Removes very lowly expressed isoforms |
+| Isoform Fraction (IF) | Removes isoforms with negligible usage |
+
+```{r}
+my_switch_list_filtered <- preFilter(
+    switchAnalyzeRlist      = my_switch_list,
+    geneExpressionCutoff    = 1,
+    isoformExpressionCutoff = 0
+)
+```
+
+```{r}
+# After filtering
+n_isoforms_after <- nrow(my_switch_list_filtered$isoformFeatures)
+n_genes_after <- length(unique(my_switch_list_filtered$isoformFeatures$gene_id))
+
+# Removed
+n_isoforms_removed <- n_isoforms - n_isoforms_after
+n_genes_removed <- n_genes - n_genes_after
+
+n_isoforms_after
+n_genes_after
+n_isoforms_removed
+n_genes_removed
+```
+
+**Filtering summary.** After filtering, **3464 isoforms** from **597 genes** remained in the dataset.  
+This means that **2911 isoforms** and **990 genes** were removed during the pre-filtering step.
+
+**Why `geneExpressionCutoff = 1`.** `geneExpressionCutoff = 1` is used to remove genes with extremely low expression, where isoform fractions can be unreliable and dominated by noise. If it were set to `0`, very weakly expressed genes would be kept, increasing false positives. If it were set higher, such as `10`, more low-to-moderately expressed genes would be removed, reducing noise but also potentially missing real isoform switches.
+
+
+# Isoform Switch Detection with DEXSeq
+
+IsoformSwitchAnalyzeR uses **DEXSeq** to test for differential isoform usage. The key concepts are:
+
+- **Isoform Fraction (IF):** The proportion of a gene's total expression that comes from a specific isoform, calculated as: $IF = \frac{isoform\_expression}{gene\_expression}$
+- **dIF (delta IF):** The change in isoform fraction between conditions: $dIF = IF_{condition2} - IF_{condition1}$
+- A **significant isoform switch** requires both:
+  - A statistically significant change: **q-value < alpha** (FDR-corrected p-value)
+  - A biologically meaningful effect size: **|dIF| > dIFcutoff**
+
+This dual-threshold approach is important because a statistically significant but tiny change in isoform usage (e.g., dIF = 0.01) is unlikely to be biologically relevant.
+
+```{r}
+my_switch_list_tested <- isoformSwitchTestDEXSeq(
+    switchAnalyzeRlist   = my_switch_list_filtered,
+    alpha                = 0.05,
+    dIFcutoff            = 0.1,
+    reduceToSwitchingGenes = FALSE
+)
+```
+
+Let us examine the results:
+
+```{r}
+# View the first rows of the switch analysis results
+head(my_switch_list_tested$isoformSwitchAnalysis)
+```
+
+```{r}
+switch_summary <- extractSwitchSummary(my_switch_list_tested)
+switch_summary
+```
+
+**Switch summary.** `extractSwitchSummary()` reports the number of switching genes and the number of individual isoforms involved in switches.
+In the results, a total of 127 genes show significant isoform switching, and 194 individual isoform switches were detected.
+
+**Interpreting `dIFcutoff`.** `dIFcutoff = 0.1` means that the isoform fraction must change by at least 10% between conditions to be considered biologically relevant. A q-value alone is not enough because a very small change can still be statistically significant, especially with low variability, but may have little biological importance.
+
+**On `reduceToSwitchingGenes`.** If set to `TRUE`, the object would keep only genes with significant isoform switching and remove the rest. This is useful to simplify downstream analysis and focus only on relevant switching genes.
+
+
+# Open Reading Frame (ORF) Analysis
+
+Now that we have identified isoform switches, we need to understand their functional consequences. The first step is to analyze the **Open Reading Frames (ORFs)** of each isoform.
+
+By providing the genome sequence (`BSgenome.Hsapiens.UCSC.hg19`), `analyzeORF()` can:
+
+- Identify the longest ORF in each transcript
+- Determine the coding sequence coordinates
+- Predict **Premature Termination Codons (PTCs)** — stop codons that appear earlier than expected, which can trigger **Nonsense-Mediated Decay (NMD)**, a quality control mechanism that degrades aberrant mRNAs
+
+```{r}
+my_switch_list_tested <- analyzeORF(
+    my_switch_list_tested,
+    genomeObject = Hsapiens,
+    showProgress = FALSE
+)
+```
+
+```{r}
+# Examine the ORF analysis results
+head(my_switch_list_tested$orfAnalysis)
+```
+
+```{r}
+sum(my_switch_list_tested$isoformFeatures$PTC, na.rm = TRUE)
+```
+
+**NMD sensitivity.** A total of **567 isoforms** are predicted to contain a premature termination codon (PTC = TRUE) and therefore may be sensitive to NMD. This is relevant because an isoform switch can change a transcript into a form that is degraded instead of translated, which may reduce functional protein production.
+
+
+# Sequence Extraction (for External Analysis)
+
+With ORFs annotated, we can extract the nucleotide and amino acid sequences for each isoform. These sequences are written to FASTA files that can be used as input for external tools:
+
+- **CPC2 / CPAT** — to predict coding potential (is this transcript likely to produce a protein?)
+- **Pfam / PfamScan** — to predict protein domains (what functional domains does the protein contain?)
+- **SignalP** — to predict signal peptides (is the protein secreted?)
+- **IUPred2A** — to predict intrinsically disordered regions (IDRs)
+
+```{r}
+my_switch_list_tested <- extractSequence(
+    my_switch_list_tested,
+    genomeObject   = Hsapiens,
+    pathToOutput   = file.path(base_dir, "notebook", "sequence_output"),
+    writeToFile    = FALSE,
+    extractAAseq   = TRUE
+)
+```
+
+```{r}
+# Preview the extracted nucleotide sequences (first 5)
+head(my_switch_list_tested$ntSequence, 5)
+```
+
+```{r}
+# Preview the extracted amino acid sequences (first 5)
+head(my_switch_list_tested$aaSequence, 5)
+```
+
+**Why extract both sequence types.** We extract nucleotide sequences to study transcript-level features such as coding potential, and amino acid sequences to study protein-level features such as domains, signal peptides, or disordered regions. Some isoforms may not have an amino acid sequence because they do not contain a valid ORF, are non-coding, or may be predicted to undergo NMD.
+
+**Note:** In a full analysis, external tools (PfamScan, CPAT, etc.) would now be run on the exported FASTA files and the results imported back into IsoformSwitchAnalyzeR. Here we proceed without these external annotations.
+
+
+# Alternative Splicing Analysis (AS)
+
+Since we know the full exon structure of all isoforms, we can classify the types of structural differences between them. The `analyzeAlternativeSplicing()` function identifies the following event types:
+
+| Abbreviation | Event Type |
+|:---:|---|
+| **ES** | Exon Skipping |
+| **MEE** | Mutually Exclusive Exons |
+| **MES** | Multiple Exon Skipping |
+| **IR** | Intron Retention |
+| **A5** | Alternative 5' Splice Site |
+| **A3** | Alternative 3' Splice Site |
+| **ATSS** | Alternative Transcription Start Site |
+| **ATTS** | Alternative Transcription Termination Site |
+
+Note that ATSS and ATTS are not strictly "splicing" events, but they are included because they represent important mechanisms of transcript diversity.
+
+```{r}
+my_switch_list_tested <- analyzeAlternativeSplicing(
+    switchAnalyzeRlist = my_switch_list_tested,
+    quiet = TRUE
+)
+```
+
+
+## AS Distribution
+
+Let us first look at the overall distribution of alternative splicing events across all isoforms involved in switches:
+
+```{r}
+extractSplicingSummary(
+    my_switch_list_tested,
+    asFractionTotal = FALSE,
+    plotGenes = FALSE
+)
+```
+
+The `plotGenes = FALSE` argument counts at the isoform level (rather than gene level), and `asFractionTotal = FALSE` shows raw counts instead of fractions.
+
+**Most frequent splicing events.** The most frequent events are **ATSS** and **ES**, followed also by **ATTS**. In this dataset, changes in transcription start site and exon skipping appear to be the most common sources of isoform differences.
+
+## AS Enrichment
+
+Are certain types of splicing events preferentially gained or lost in one condition? `extractSplicingEnrichment()` tests whether the fraction of events that are "gains" (as opposed to "losses") deviates from 50% using a binomial test.
+
+```{r}
+splicingEnrichment <- extractSplicingEnrichment(
+    my_switch_list_tested,
+    splicingToAnalyze = 'all',
+    returnResult      = TRUE,
+    returnSummary     = TRUE
+)
+```
+
+**Splicing enrichment.** No splicing event type appears to be significantly enriched, since all points are shown as **FALSE** for **FDR < 0.05**. The plot suggests some trends, such as more **ATSS gains** and fewer **IR gains**, but none are statistically significant.
+
+**Caveat: chromosome-10-only analysis.** Because only **chromosome 10** is analyzed, the number of genes and events is much smaller than in a genome-wide analysis. This reduces statistical power, so real enrichments may be missed and the results may not represent the full transcriptome.
+
+
+# Isoform Switching (IS)
+
+## IS Consequences
+
+This is the central analysis step. `analyzeSwitchConsequences()` performs pairwise comparisons between the isoforms involved in each switch to determine the **functional consequences**. For each switch, it identifies which isoform gains usage (dIF > 0) and which loses usage (dIF < 0), then compares their features.
+
+We analyze the following consequences (additional ones like `coding_potential` and `domains_identified` require external tool results):
+
+```{r}
+my_switch_list_tested <- analyzeSwitchConsequences(
+    my_switch_list_tested,
+    consequencesToAnalyze = c('tss', 'tts', 'intron_retention', 'ORF_seq_similarity', 'NMD_status'),
+    showProgress = FALSE
+)
+```
+
+Now let us examine the functional consequences of the isoform switches:
+
+```{r}
+extractConsequenceSummary(
+    my_switch_list_tested,
+    consequencesToAnalyze = 'all',
+    plotGenes        = FALSE,
+    asFractionTotal  = FALSE
+)
+```
+
+**Most frequent functional consequences.** The most frequent consequences are changes in **transcription start site (TSS)**, followed by **ORF length/similarity** changes and **transcription termination site (TTS)** changes. Intron retention and NMD status changes are less frequent.
+
+## IS Enrichment
+
+Are certain consequences preferentially associated with switches in one direction? The enrichment test asks: among all switches involving a particular consequence (e.g., NMD gain/loss), is the proportion of gains significantly different from 50%?
+
+```{r}
+consequence_enrichment <- extractConsequenceEnrichment(
+    my_switch_list_tested,
+    consequencesToAnalyze = 'all',
+    plot = TRUE
+)
+```
+
+The plot shows the fraction of events resulting in a **gain** of each consequence type. The dashed line at 0.5 indicates no enrichment. Points colored in red are statistically significant (FDR < 0.05).
+
+```{r}
+consequence_enrichment
+subset(consequence_enrichment, feature == "Tss more downstream (paired with Tss more upstream)")$propQval
+```
+
+**Consequence enrichment.** No consequences are significantly enriched for gains or losses, since all adjusted p-values are above 0.05. For the **TSS** consequence, the adjusted p-value is **0.3675912**.
+
+**What NMD enrichment would mean.** If **NMD gain** were significantly enriched in the Doxycycline condition, it would suggest that Doxycycline promotes switches toward isoforms that are more likely to be degraded by nonsense-mediated decay, which could reduce functional protein production.
+
+
+## IS Visualization
+
+A volcano plot provides a global view of all isoform switching events, plotting the effect size (dIF) against statistical significance (-log10 q-value):
+
+```{r}
+ggplot(
+    data = my_switch_list_tested$isoformFeatures,
+    aes(x = dIF, y = -log10(isoform_switch_q_value))
+) +
+    geom_point(
+        aes(color = abs(dIF) > 0.1 & isoform_switch_q_value < 0.05),
+        size = 1.2, alpha = 0.6
+    ) +
+    geom_hline(yintercept = -log10(0.05), linetype = 'dashed', color = "gray40") +
+    geom_vline(xintercept = c(-0.1, 0.1), linetype = 'dashed', color = "gray40") +
+    facet_wrap(~ condition_2) +
+    scale_color_manual('Significant\nIsoform Switch', values = c('black', 'red')) +
+    labs(
+        title    = "Volcano Plot of Isoform Switching (Chr10)",
+        subtitle = "ASP14 Control vs Doxycycline",
+        x = 'Difference in Isoform Fraction (dIF)',
+        y = '-Log10 (Isoform Switch Q-Value)'
+    ) +
+    theme_bw() +
+    theme(legend.position = "bottom")
+```
+
+```{r}
+# Significant isoforms with gained usage in Doxycycline
+upper_right <- sum(
+    my_switch_list_tested$isoformFeatures$dIF > 0.1 &
+    my_switch_list_tested$isoformFeatures$isoform_switch_q_value < 0.05,
+    na.rm = TRUE
+)
+
+# Significant isoforms with lost usage in Doxycycline
+upper_left <- sum(
+    my_switch_list_tested$isoformFeatures$dIF < -0.1 &
+    my_switch_list_tested$isoformFeatures$isoform_switch_q_value < 0.05,
+    na.rm = TRUE
+)
+
+upper_right
+upper_left
+```
+
+**Volcano plot quadrants.** There are **105 isoforms** in the upper-right quadrant, meaning they show a significant increase in usage in Doxycycline. There are **96 isoforms** in the upper-left quadrant, meaning they show a significant decrease in usage.
+
+**Large-effect, non-significant isoforms.** Some isoforms do have large dIF values without reaching statistical significance. This may happen if there is high variability between replicates, low expression, or limited statistical power.
+
+
+## Top Genes with IS
+
+Let us identify the top switches with functional consequences:
+
+```{r}
+# Extract top switches with functional consequences
+top_switches <- extractTopSwitches(
+    my_switch_list_tested,
+    filterForConsequences = TRUE,
+    n = 10,
+    extractGenes = FALSE,
+    sortByQvals  = TRUE
+)
+print(top_switches)
+```
+
+**Top switching genes.** The top 3 genes are **ENSG00000150093**, **ENSG00000119927**, and **ENSG00000166033**. To assess whether they are linked to cancer or EMT, I would check their gene names and then search databases and literature such as GeneCards, UniProt, NCBI Gene, and PubMed for known roles in tumor progression, invasion, metastasis, or epithelial–mesenchymal transition.
+
+```{r}
+top_gene <- top_switches$gene_id[1]
+top_iso  <- top_switches$isoform_id[1]
+
+subset(
+  my_switch_list_tested$switchConsequence,
+  gene_id == top_switches$gene_id[1] & isoformUpregulated == top_switches$isoform_id[1],
+  select = c(gene_id, gene_name, isoformUpregulated, isoformDownregulated, featureCompared, switchConsequence)
+)
+```
+
+**Top switch consequence.** For the top switch in ITGB1, the detected consequences were a change in transcription start site (TSS), specifically “Tss more downstream”, and a change in transcription termination site (TTS), specifically “Tts more upstream.” No consequence was detected for intron retention, ORF sequence similarity, or NMD status.
+
+
+# Gene-Specific Analysis: ADD3 Gene (Validated Isoform Switch)
+
+The gene-specific mode allows detailed inspection of individual switching events. We focus on **ADD3** (Adducin 3), which was identified in the original study (Saulnier et al. 2021) as a gene with a confirmed isoform switch. ADD3 encodes an EMT-associated protein involved in actin cytoskeleton remodeling. The authors validated the isoform switch by western blot.
+
+## Validation
+
+First, let us validate that ADD3 is among the identified switches with consequences.
+
+```{r}
+# Check if ADD3 is among the switches with consequences
+switchingIso <- extractTopSwitches(
+    my_switch_list_tested,
+    filterForConsequences = TRUE,
+    n = NA,
+    extractGenes = FALSE,
+    sortByQvals  = TRUE
+)
+subset(switchingIso, gene_name == 'ADD3')
+```
+
+Now, let us annotate the ADD3 gene on our volcano plot to see where it falls in the global landscape:
+
+```{r}
+library(ggrepel)
+
+ggplot(
+    data = my_switch_list_tested$isoformFeatures,
+    aes(x = dIF, y = -log10(isoform_switch_q_value))
+) +
+    geom_point(
+        aes(color = abs(dIF) > 0.1 & isoform_switch_q_value < 0.05),
+        size = 1.2, alpha = 0.6
+    ) +
+    geom_hline(yintercept = -log10(0.05), linetype = 'dashed', color = "gray40") +
+    geom_vline(xintercept = c(-0.1, 0.1), linetype = 'dashed', color = "gray40") +
+    facet_wrap(~ condition_2) +
+    scale_color_manual('Significant\nIsoform Switch', values = c('black', 'red')) +
+    geom_text_repel(
+        data = subset(my_switch_list_tested$isoformFeatures, gene_name == "ADD3"),
+        aes(label = gene_name),
+        size = 4, color = "blue",
+        box.padding = 0.75, point.padding = 0.3,
+        segment.color = "blue", segment.size = 0.5,
+        min.segment.length = 0
+    ) +
+    labs(
+        title    = "Volcano Plot of Isoform Switching (Chr10)",
+        subtitle = "ASP14 Control vs Doxycycline — ADD3 highlighted",
+        x = 'Difference in Isoform Fraction (dIF)',
+        y = '-Log10 (Isoform Switch Q-Value)'
+    ) +
+    theme_bw() +
+    theme(legend.position = "bottom")
+```
+
+**ADD3 on the volcano plot.** ADD3 shows a clear significant isoform switch, with one isoform decreasing and another increasing in Doxycycline, but it is not among the most extreme or most significant events in the dataset. There are other switches with larger dIF values and much lower q-values.
+
+## Gene Expression
+
+First, let us examine whether the total gene expression changes:
+
+```{r}
+switchPlotGeneExp(my_switch_list_tested, gene = 'ADD3',
+                  condition1 = 'Control', condition2 = 'Doxycycline')
+```
+
+
+## Transcript Structure
+
+The transcript plot shows the exon-intron structure and any annotated ORFs:
+
+```{r}
+switchPlotTranscript(my_switch_list_tested, gene = 'ADD3',
+                     condition1 = 'Control', condition2 = 'Doxycycline')
+```
+
+## Isoform Expression
+
+Now, let us look at the expression of individual isoforms:
+
+```{r}
+switchPlotIsoExp(my_switch_list_tested, gene = 'ADD3',
+                 condition1 = 'Control', condition2 = 'Doxycycline')
+```
+
+## Isoform Usage (Isoform Fraction)
+
+The isoform usage plot shows the **fraction** of gene expression attributable to each isoform — this is the IF value that is central to the switching analysis:
+
+```{r}
+switchPlotIsoUsage(my_switch_list_tested, gene = 'ADD3',
+                   condition1 = 'Control', condition2 = 'Doxycycline')
+```
+
+**ADD3 gene expression.** Total ADD3 expression increases clearly in Doxycycline. Therefore, this is a case of both differential gene expression and differential isoform usage.
+
+**Dominant ADD3 isoforms.** In Control, the dominant isoform is ENST00000360162. In Doxycycline, ENST00000360162 remains the dominant isoform, although ENST00000277900 increases strongly and ENST00000356080 decreases. Therefore, ADD3 shows differential isoform usage, but not a complete change in the dominant isoform.
+
+**Estimating dIF visually.** The largest visual shift is for ENST00000356080, with an estimated dIF of about -0.25 to -0.30. This agrees with the reported value and is clearly above the significance cutoff of |dIF| > 0.1.
+
+**ADD3 transcript structure.** The switching isoforms appear to differ mainly in their transcript ends, especially the first exon / transcription start site and also the last exon / transcription termination site, rather than showing a major exon-skipping event in the internal coding region.
+
+# Conclusions
+
+**Overall conclusions.** Overall, the analysis identified widespread isoform switching in ASP14 cells after Doxycycline treatment, with 127 genes showing significant switches. The most common consequences involved TSS, TTS, and ORF-related changes. The validated example ADD3 showed a clear change in isoform usage, supporting that Doxycycline affects transcript structure as well as overall gene expression.
+
+**Isoform switching vs. standard DGE.** Isoform switching analysis provides two main advantages over standard DGE. First, it can detect changes within a gene even when total gene expression alone does not fully explain the regulation; for example, ADD3 showed clear redistribution between isoforms. Second, it reveals functional consequences such as changes in TSS, TTS, ORF length, or NMD sensitivity, which standard gene-level analysis cannot detect.
+
+
+```{r}
+sessioninfo::session_info()
+```

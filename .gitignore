@@ -1,0 +1,22 @@
+# Data / pipeline outputs (regenerated separately, see data/README.md)
+data/reference_transcriptome_annotation.gtf
+data/transcriptomes_quantification/
+data/mapped_collection/
+data/assembled_transcripts/
+data/QC_reports/
+notebook/sequence_output/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# Rendered output (regenerate with rmarkdown::render)
+*.html
+
+# LibreOffice/Word lock files
+.~lock.*
+
+# OS
+.DS_Store

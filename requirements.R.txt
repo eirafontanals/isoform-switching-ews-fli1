@@ -1,0 +1,16 @@
+# R packages required to run notebook/isoform_switching_analysis.Rmd
+#
+# Install with (or run install.sh, which also sets up the pyGenomeTracks side):
+#   if (!require('BiocManager', quietly = TRUE)) install.packages('BiocManager')
+#   BiocManager::install(c('IsoformSwitchAnalyzeR', 'BSgenome.Hsapiens.UCSC.hg19'))
+#   install.packages(c('ggplot2', 'ggrepel', 'sessioninfo'))
+
+IsoformSwitchAnalyzeR   # v2.2.0
+BSgenome.Hsapiens.UCSC.hg19
+ggplot2
+ggrepel
+sessioninfo
+
+# Optional, for scripts/run_pygenometracks.sh (genome-browser track plot):
+#   conda create -n pygenometracks -c bioconda -c conda-forge mamba python=3.9
+#   mamba install -n pygenometracks -c conda-forge -c bioconda pygenometracks
